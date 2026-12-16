@@ -168,6 +168,38 @@ public final class SelfTest {
         for (int i = 0; i < Trail.MAX_SEEDS + 5; i++) big.add(Markers.marker(), "POST", "http://h/x", "a", "BODY", "");
         T.eq("trail is bounded", Trail.MAX_SEEDS, big.size());
 
+        // ---- memory bounds (R7)
+        Trail many = new Trail();
+        int total = 0;
+        for (int i = 0; i < 400; i++) {
+            Trail.Seed sd = many.add(Markers.marker(), "POST", "http://h/x" + i, "a", "BODY", "");
+            for (int k = 0; k < Trail.MAX_SINKS_PER_SEED + 10; k++) { many.addSink(sd, "k" + k, "label " + k); total++; }
+        }
+        T.check("sinks per seed are capped", many.sinkLabels(many.seeds().get(many.size() - 1)).size() == Trail.MAX_SINKS_PER_SEED);
+        T.check("total sink entries are capped", total > Trail.MAX_SINKS_TOTAL && many.sinkCount() <= Trail.MAX_SINKS_TOTAL);
+        T.check("the newest seed survives sink eviction", many.lookup(many.seeds().get(many.size() - 1).marker) != null && many.size() < 400);
+        Trail.Seed longSeed = many.seeds().get(many.size() - 1);
+        many.addSink(longSeed, "x".repeat(5000), "y".repeat(5000));
+        List<String> ls = many.sinkLabels(longSeed);
+        T.check("long sink labels are cut", ls.get(ls.size() - 1).length() <= Trail.MAX_TEXT + 1);
+        many.clear();
+        T.check("cleared trail holds no sinks or seeds", many.sinkCount() == 0 && many.isEmpty() && many.size() == 0);
+        Trail reload = Trail.fromJson(t.toJson());
+        T.eq("restored sink count", 1, reload.sinkCount());
+
+        // ---- settings (R1, R3, R4)
+        T.eq("descriptive extension name", "InputTrail – Stored Input & Second-Order Sink Mapper", InputTrailExtension.NAME);
+        T.eq("tab keeps the short brand", "InputTrail", InputTrailExtension.TAB);
+        InputTrailExtension.Settings def = InputTrailExtension.Settings.DEFAULTS;
+        T.check("defaults: probe and auto-tracking off", !def.probe() && !def.autoTrack());
+        T.check("defaults: skip list protects CSRF tokens and passwords", def.skipPattern().matcher("csrf_token").find() && def.skipPattern().matcher("password").find());
+        T.check("valid skip regex has no error", InputTrailExtension.skipError(InputTrailExtension.DEFAULT_SKIP) == null);
+        T.check("blank skip regex has no error", InputTrailExtension.skipError("  ") == null);
+        T.check("invalid skip regex is reported", InputTrailExtension.skipError("token|(") != null);
+        T.check("blank skip regex marks everything", InputTrailExtension.compileSkip("") == null);
+        T.check("write methods", InputTrailExtension.isWrite("post") && InputTrailExtension.isWrite("PUT") && InputTrailExtension.isWrite("PATCH"));
+        T.check("GET / DELETE are never seeded", !InputTrailExtension.isWrite("GET") && !InputTrailExtension.isWrite("DELETE") && !InputTrailExtension.isWrite(null));
+
         T.done();
     }
 }

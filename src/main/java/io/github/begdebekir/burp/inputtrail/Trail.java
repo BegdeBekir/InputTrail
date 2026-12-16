@@ -16,8 +16,12 @@ import java.util.concurrent.ConcurrentHashMap;
  * for the Burp project file. No HTTP messages are kept here.
  */
 public final class Trail {
-    static final int MAX_SEEDS = 2000;
-    static final int MAX_SINKS_PER_SEED = 100;
+    static final int MAX_SEEDS = 1000;
+    static final int MAX_SINKS_PER_SEED = 50;
+    /** Sink entries kept over all seeds; beyond it the oldest seeds are forgotten first. */
+    static final int MAX_SINKS_TOTAL = 10_000;
+    /** Sink keys and labels are short derived strings; longer ones (very long URLs) are cut. */
+    static final int MAX_TEXT = 400;
 
     /** One tracked input: the parameter of a request into which a marker (and optionally a probe) was written. */
     public static final class Seed {
@@ -52,6 +56,7 @@ public final class Trail {
     private final LinkedHashMap<Integer, Seed> seeds = new LinkedHashMap<>();
     private final ConcurrentHashMap<String, Ref> index = new ConcurrentHashMap<>();
     private int nextId = 1;
+    private int totalSinks;
 
     public synchronized Seed add(String marker, String method, String url, String param, String paramType, String fingerprint) {
         Seed s = new Seed(nextId++, marker, null, method, url, param, paramType, fingerprint == null ? "" : fingerprint, System.currentTimeMillis());
@@ -61,15 +66,35 @@ public final class Trail {
 
     private void put(Seed s) {
         seeds.put(s.id, s);
+        totalSinks += s.sinkKeys.size();
         index.put(s.marker, new Ref(s, false));
         if (s.probe != null) index.put(s.probe, new Ref(s, true));
-        while (seeds.size() > MAX_SEEDS) {
-            Iterator<Seed> it = seeds.values().iterator();
+        while (seeds.size() > MAX_SEEDS) evictOldest(null);
+        while (totalSinks > MAX_SINKS_TOTAL && evictOldest(s)) { /* keep evicting */ }
+    }
+
+    /** Forgets the oldest seed other than {@code keep}; false when there is none. */
+    private boolean evictOldest(Seed keep) {
+        Iterator<Seed> it = seeds.values().iterator();
+        while (it.hasNext()) {
             Seed old = it.next();
+            if (old == keep) continue;
             it.remove();
+            totalSinks -= old.sinkKeys.size();
             index.remove(old.marker);
             if (old.probe != null) index.remove(old.probe);
+            return true;
         }
+        return false;
+    }
+
+    /** Total sink entries held (bounded by {@link #MAX_SINKS_TOTAL}). */
+    public synchronized int sinkCount() {
+        return totalSinks;
+    }
+
+    static String cut(String v) {
+        return v == null || v.length() <= MAX_TEXT ? v : v.substring(0, MAX_TEXT) + "…";
     }
 
     /** Takes over every seed (with its sinks) of a trail restored from the project file. */
@@ -97,10 +122,18 @@ public final class Trail {
 
     /** Records a sink for the seed; false when this exact sink was already recorded (de-duplication). */
     public synchronized boolean addSink(Seed s, String key, String label) {
+        key = cut(key);
         if (s.sinkKeys.contains(key)) return false;
         s.sinkKeys.add(key);
-        s.sinkLabels.add(label);
-        while (s.sinkKeys.size() > MAX_SINKS_PER_SEED) { s.sinkKeys.remove(0); s.sinkLabels.remove(0); }
+        s.sinkLabels.add(cut(label));
+        boolean live = seeds.get(s.id) == s;
+        if (live) totalSinks++;
+        while (s.sinkKeys.size() > MAX_SINKS_PER_SEED) {
+            s.sinkKeys.remove(0);
+            s.sinkLabels.remove(0);
+            if (live) totalSinks--;
+        }
+        while (live && totalSinks > MAX_SINKS_TOTAL && evictOldest(s)) { /* keep evicting */ }
         return true;
     }
 
@@ -121,6 +154,7 @@ public final class Trail {
     public synchronized void clear() {
         seeds.clear();
         index.clear();
+        totalSinks = 0;
     }
 
     // ------------------------------------------------------------------ persistence
@@ -166,7 +200,8 @@ public final class Trail {
                 List<Object> keys = MiniJson.asList(o.get("sinkKeys"));
                 List<Object> labels = MiniJson.asList(o.get("sinkLabels"));
                 if (keys != null && labels != null && keys.size() == labels.size()) {
-                    for (int i = 0; i < keys.size(); i++) { s.sinkKeys.add(str(keys.get(i))); s.sinkLabels.add(str(labels.get(i))); }
+                    int from = Math.max(0, keys.size() - MAX_SINKS_PER_SEED);
+                    for (int i = from; i < keys.size(); i++) { s.sinkKeys.add(cut(str(keys.get(i)))); s.sinkLabels.add(cut(str(labels.get(i)))); }
                 }
                 t.put(s);
                 t.nextId = Math.max(t.nextId, s.id + 1);
